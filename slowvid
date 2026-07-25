@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def atempo_chain(speed: float) -> list[str]:
+    if 0.5 <= speed <= 2.0:
+        return [f"atempo={speed}"]
+    filters = []
+    while speed < 0.5:
+        filters.append("atempo=0.5")
+        speed /= 0.5
+    while speed > 2.0:
+        filters.append("atempo=2.0")
+        speed /= 2.0
+    if abs(speed - 1.0) > 1e-6:
+        filters.append(f"atempo={speed:.6f}")
+    return filters
+
+
+def get_source_fps(path: str) -> float:
+    cmd = [
+        "ffprobe", "-v", "0",
+        "-of", "json",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=r_frame_rate",
+        path,
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        data = json.loads(result.stdout)
+        fps_str = data["streams"][0]["r_frame_rate"]
+        num, den = fps_str.split("/")
+        return float(num) / float(den)
+    except (KeyError, IndexError, ValueError, ZeroDivisionError):
+        return 30.0
+
+
+def build_minterpolate(fps: float, preset: str) -> str:
+    opts = {
+        "fast": f"minterpolate=fps={fps}:mi_mode=mci:mc_mode=obmc:me_mode=bilat:me=epzs:vsbmc=0",
+        "medium": f"minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bilat:me=epzs:vsbmc=0",
+        "slow": f"minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=umh:vsbmc=1",
+    }
+    return opts.get(preset, opts["medium"])
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Slow down a video using ffmpeg",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""\
+examples:
+  slowvid video.mp4
+  slowvid video.mp4 -o slow.mp4
+  slowvid video.mp4 -s 0.25 --mute
+  slowvid video.mp4 -s 1.5
+  slowvid video.mp4 --smooth
+  slowvid video.mp4 --smooth --smooth-preset slow
+""",
+    )
+    parser.add_argument("input", help="input video file")
+    parser.add_argument("-o", "--output", help="output file (default: input_SPEEDx[_smooth].ext)")
+    parser.add_argument(
+        "-s", "--speed", type=float, default=0.5,
+        help="speed multiplier (default: 0.5, must be > 0)",
+    )
+    parser.add_argument(
+        "--mute", action="store_true",
+        help="remove audio instead of slowing it",
+    )
+    parser.add_argument(
+        "--smooth", action="store_true",
+        help="use motion-compensated frame interpolation for smooth slow-mo",
+    )
+    parser.add_argument(
+        "--smooth-preset", choices=["fast", "medium", "slow"],
+        default="medium",
+        help="minterpolate quality/speed tradeoff (default: medium)",
+    )
+
+    args = parser.parse_args()
+
+    if args.speed <= 0:
+        parser.error("--speed must be greater than 0")
+
+    inp = Path(args.input)
+    if not inp.exists():
+        parser.error(f"file not found: {args.input}")
+
+    if not shutil.which("ffmpeg"):
+        sys.exit("error: ffmpeg not found -- install with: brew install ffmpeg")
+
+    if args.speed > 10:
+        print(f"warning: speed {args.speed} may produce poor results. "
+              "Consider setting --speed to 10 or lower.", file=sys.stderr)
+
+    tag = "_smooth" if args.smooth else ""
+    out_stem = f"{inp.stem}_{args.speed}x{tag}"
+    out = Path(args.output) if args.output else inp.with_name(f"{out_stem}{inp.suffix}")
+
+    if out.exists() and inp.resolve() != out.resolve():
+        print(f"warning: {out} already exists -- overwriting", file=sys.stderr)
+
+    if args.smooth and args.speed < 1.0:
+        source_fps = get_source_fps(str(inp))
+        target_fps = round(source_fps / args.speed)
+        vf = f"setpts={1 / args.speed}*PTS,{build_minterpolate(target_fps, args.smooth_preset)}"
+        output_r = source_fps
+    else:
+        vf = f"setpts={1 / args.speed}*PTS"
+        output_r = None
+
+    cmd = ["ffmpeg", "-i", str(inp), "-filter:v", vf]
+    if output_r:
+        cmd.extend(["-r", f"{output_r:.4f}"])
+
+    if args.mute:
+        cmd.append("-an")
+    else:
+        filters = atempo_chain(args.speed)
+        if filters:
+            cmd.extend(["-filter:a", ",".join(filters)])
+        else:
+            cmd.extend(["-c:a", "copy"])
+
+    cmd.append(str(out))
+
+    print(f"slowing {inp.name} by {args.speed}x into {out.name}...", file=sys.stderr)
+    if args.smooth and args.speed < 1.0:
+        print(f"  motion interpolation @ {target_fps}fps [{args.smooth_preset}]", file=sys.stderr)
+    result = subprocess.run(cmd, stderr=subprocess.PIPE, text=True)
+
+    if result.returncode != 0:
+        print(f"error: ffmpeg failed with code {result.returncode}", file=sys.stderr)
+        print(result.stderr, file=sys.stderr)
+        sys.exit(1)
+
+    size = os.path.getsize(out)
+    print(f"done -- {out.name} ({size / 1_000_000:.1f} MB)", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

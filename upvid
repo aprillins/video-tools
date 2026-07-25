@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+
+MODELS_INFO = {
+    "fsrcnn": {"scales": [2, 3, 4], "desc": "Fastest, decent quality"},
+    "espcn": {"scales": [2, 3, 4], "desc": "Fast, good quality"},
+    "lapsrn": {"scales": [2, 4, 8], "desc": "Good quality, supports x8"},
+    "edsr": {"scales": [2, 3, 4], "desc": "Best quality, slowest"},
+}
+
+MODEL_URLS = {
+    "fsrcnn": "https://github.com/Saafke/FSRCNN_Tensorflow/raw/master/models/FSRCNN_x{}.pb",
+    "espcn": "https://github.com/fannymonori/TF-ESPCN/raw/master/export/ESPCN_x{}.pb",
+    "lapsrn": "https://github.com/fannymonori/TF-LapSRN/raw/master/export/LapSRN_x{}.pb",
+    "edsr": "https://github.com/Saafke/EDSR_Tensorflow/raw/master/models/EDSR_x{}.pb",
+}
+
+CACHE_DIR = Path.home() / ".cache" / "upvid"
+
+
+def unsharp(img, strength: float) -> object:
+    import cv2
+    if strength <= 0:
+        return img
+    sigma = 1.0 + strength * 0.2
+    blurred = cv2.GaussianBlur(img, (0, 0), sigmaX=sigma)
+    return cv2.addWeighted(img, 1.0 + strength, blurred, -strength, 0)
+
+
+def get_source_info(path: str):
+    cmd = [
+        "ffprobe", "-v", "0", "-of", "json",
+        "-show_entries", "stream=r_frame_rate,width,height,codec_type",
+        path,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    data = json.loads(result.stdout)
+
+    fps = 30.0
+    width = height = 0
+    has_audio = False
+
+    for stream in data.get("streams", []):
+        t = stream.get("codec_type")
+        if t == "video":
+            r = stream.get("r_frame_rate", "30/1")
+            num, den = r.split("/")
+            fps = float(num) / float(den)
+            width = stream.get("width", 0)
+            height = stream.get("height", 0)
+        elif t == "audio":
+            has_audio = True
+
+    return fps, has_audio, width, height
+
+
+def download_model(model: str, scale: int) -> Path:
+    model_dir = CACHE_DIR / "models"
+    model_path = model_dir / f"{model}_x{scale}.pb"
+
+    if model_path.exists():
+        return model_path
+
+    url = MODEL_URLS[model].format(scale)
+    print(f"  downloading {model}_x{scale} model...", file=sys.stderr)
+    model_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        urllib.request.urlretrieve(url, str(model_path))
+    except Exception as e:
+        model_path.unlink(missing_ok=True)
+        sys.exit(f"error: failed to download {model} model: {e}")
+
+    return model_path
+
+
+def progress_bar(count: int, total: int, prefix: str = "") -> None:
+    pct = count / total * 100
+    bar_len = 30
+    filled = int(bar_len * count / total)
+    bar = "█" * filled + "░" * (bar_len - filled)
+    print(f"\r  {prefix} [{bar}] {count}/{total} ({pct:.0f}%)", end="", file=sys.stderr)
+    if count == total:
+        print(file=sys.stderr)
+
+
+def extract_frames(src: str, dst: str) -> int:
+    cmd = [
+        "ffmpeg", "-i", src, "-q:v", "1",
+        "-start_number", "0",
+        os.path.join(dst, "frame_%08d.png"),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        sys.exit(f"error: ffmpeg frame extraction failed: {result.stderr}")
+
+    count = len([f for f in os.listdir(dst) if f.endswith(".png")])
+    return count
+
+
+def reassemble(
+    src_video: str,
+    frames_dir: str,
+    fps: float,
+    output: str,
+    num_frames: int,
+) -> None:
+    input_pattern = os.path.join(frames_dir, "frame_%08d.png")
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-framerate", str(fps),
+        "-start_number", "0",
+        "-i", input_pattern,
+        "-i", src_video,
+        "-map", "0:v",
+        "-map", "1:a?",
+        "-c:v", "libx264",
+        "-crf", "18",
+        "-preset", "medium",
+        "-c:a", "copy",
+        "-pix_fmt", "yuv420p",
+        output,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        sys.exit(f"error: reassembly failed: {result.stderr}")
+
+
+def check_opencv():
+    try:
+        import cv2
+        cv2.dnn_superres.DnnSuperResImpl_create()
+    except ImportError:
+        sys.exit(
+            "error: opencv-contrib-python not found.\n"
+            "  Install with: pip install opencv-contrib-python"
+        )
+    except AttributeError:
+        sys.exit(
+            "error: opencv-contrib-python is installed but dnn_superres is missing.\n"
+            "  Reinstall with: pip install --force-reinstall opencv-contrib-python"
+        )
+
+
+def upscale_ai(
+    input_path: str, output_path: str, scale: int, model: str, denoise: int, sharpen: int
+) -> None:
+    check_opencv()
+    import cv2
+
+    fps, has_audio, src_w, src_h = get_source_info(input_path)
+    out_w, out_h = src_w * scale, src_h * scale
+    print(f"  source: {src_w}x{src_h} @ {fps:.2f}fps", file=sys.stderr)
+    print(f"  output: {out_w}x{out_h}", file=sys.stderr)
+
+    if model is None:
+        for m in ["fsrcnn", "espcn", "lapsrn", "edsr"]:
+            if scale in MODELS_INFO[m]["scales"]:
+                model = m
+                break
+        if model is None:
+            sys.exit(f"error: no model supports scale {scale}x")
+
+    model_path = download_model(model, scale)
+
+    print(f"  model: {model}_x{scale}", file=sys.stderr)
+    if model == "edsr":
+        print("  note: EDSR is slow for video. Consider fsrcnn or espcn.", file=sys.stderr)
+
+    print("  loading model...", file=sys.stderr)
+    sr = cv2.dnn_superres.DnnSuperResImpl_create()
+    sr.readModel(str(model_path))
+    sr.setModel(model.lower(), scale)
+
+    tmp = Path(tempfile.mkdtemp(prefix="upvid_"))
+    frames_dir = tmp / "frames"
+    upscaled_dir = tmp / "upscaled"
+    frames_dir.mkdir()
+    upscaled_dir.mkdir()
+
+    try:
+        print("  extracting frames...", file=sys.stderr)
+        total = extract_frames(input_path, str(frames_dir))
+
+        print(f"  upscaling {total} frames...", file=sys.stderr)
+        start = time.time()
+        for i in range(total):
+            src_path = frames_dir / f"frame_{i:08d}.png"
+            dst_path = upscaled_dir / f"frame_{i:08d}.png"
+
+            img = cv2.imread(str(src_path))
+            if img is None:
+                print(f"\n  warning: skipped frame {i}", file=sys.stderr)
+                continue
+
+            if denoise > 0:
+                h = min(denoise * 3, 30)
+                img = cv2.fastNlMeansDenoisingColored(img, None, h, h, 7, 21)
+
+            result = sr.upsample(img)
+            if sharpen > 0:
+                result = unsharp(result, sharpen * 0.25)
+            cv2.imwrite(str(dst_path), result)
+
+            progress_bar(i + 1, total, "upscaling")
+
+        elapsed = time.time() - start
+        avg = elapsed / total if total else 0
+        print(f"  done: {elapsed:.0f}s total, {avg:.2f}s/frame", file=sys.stderr)
+
+        print("  assembling output...", file=sys.stderr)
+        reassemble(input_path, str(upscaled_dir), fps, output_path, total)
+
+    finally:
+        shutil.rmtree(str(tmp), ignore_errors=True)
+
+
+def upscale_lanczos(input_path: str, output_path: str, scale: int, denoise: int, sharpen: int) -> None:
+    vf = f"scale=iw*{scale}:ih*{scale}:flags=lanczos"
+
+    if denoise > 0:
+        luma = min(denoise * 1.5, 15)
+        chroma = min(denoise * 0.8, 8)
+        vf += f",hqdn3d={luma}:{chroma}:{luma}:{chroma}"
+
+    if sharpen > 0:
+        vf += f",unsharp=luma_msize_x=5:luma_msize_y=5:luma_amount={sharpen * 0.25:.2f}"
+
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", input_path,
+        "-vf", vf,
+        "-c:a", "copy",
+        "-pix_fmt", "yuv420p",
+        output_path,
+    ]
+    print(f"  filter: {vf}", file=sys.stderr)
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        sys.exit(f"error: ffmpeg failed: {result.stderr}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Upscale a video using AI super-resolution or Lanczos scaling",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""\
+examples:
+  upvid video.mp4
+  upvid video.mp4 --model espcn
+  upvid video.mp4 -s 4
+  upvid video.mp4 --denoise 5
+  upvid video.mp4 --sharpen 5
+  upvid video.mp4 --method lanczos
+  upvid video.mp4 -o output.mp4
+""",
+    )
+    parser.add_argument("input", help="input video file")
+    parser.add_argument("-o", "--output", help="output file")
+    parser.add_argument(
+        "-s", "--scale", type=int, default=2,
+        help="scale factor: 2, 3, 4, or 8 (default: 2)",
+    )
+    parser.add_argument(
+        "-m", "--model",
+        choices=list(MODELS_INFO.keys()),
+        help="AI model: fsrcnn (fastest), espcn (fast), lapsrn, edsr (best)",
+    )
+    parser.add_argument(
+        "--method", choices=["ai", "lanczos"], default="ai",
+        help="upscaling method (default: ai)",
+    )
+    parser.add_argument(
+        "--sharpen", type=int, default=0, metavar="0-10",
+        help="sharpen strength 0-10 (default: 0)",
+    )
+    parser.add_argument(
+        "--denoise", type=int, default=0, metavar="0-10",
+        help="denoise strength 0-10 (default: 0)",
+    )
+
+    args = parser.parse_args()
+
+    if not shutil.which("ffmpeg"):
+        sys.exit("error: ffmpeg not found -- install with: brew install ffmpeg")
+
+    if args.scale < 2:
+        parser.error("scale must be 2 or higher")
+
+    inp = Path(args.input)
+    if not inp.exists():
+        parser.error(f"file not found: {args.input}")
+
+    if args.model and args.scale not in MODELS_INFO[args.model]["scales"]:
+        supported = MODELS_INFO[args.model]["scales"]
+        parser.error(f"{args.model} does not support {args.scale}x (supports {supported})")
+
+    if args.scale not in [2, 3, 4, 8]:
+        parser.error("scale must be 2, 3, 4, or 8")
+
+    if args.method == "ai" and args.model is None:
+        supported = False
+        for info in MODELS_INFO.values():
+            if args.scale in info["scales"]:
+                supported = True
+                break
+        if not supported:
+            parser.error(f"no AI model supports {args.scale}x. Try --method lanczos.")
+
+    tag = f"{args.scale}x"
+    if args.method == "lanczos":
+        tag += "_lanczos"
+    elif args.model:
+        tag += f"_{args.model}"
+
+    out = Path(args.output) if args.output else inp.with_name(
+        f"{inp.stem}_{tag}{inp.suffix}"
+    )
+
+    if out.exists() and inp.resolve() != out.resolve():
+        print(f"warning: {out} already exists -- overwriting", file=sys.stderr)
+
+    _, _, src_w, src_h = get_source_info(str(inp))
+    print(f"{inp.name} -> {out.name}", file=sys.stderr)
+    print(f"  {src_w}x{src_h} -> {src_w * args.scale}x{src_h * args.scale}", file=sys.stderr)
+
+    if args.method == "ai":
+        upscale_ai(str(inp), str(out), args.scale, args.model, args.denoise, args.sharpen)
+    else:
+        upscale_lanczos(str(inp), str(out), args.scale, args.denoise, args.sharpen)
+
+    size = os.path.getsize(out)
+    print(f"done -- {out.name} ({size / 1_000_000:.1f} MB)", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
